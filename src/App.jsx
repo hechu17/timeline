@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ageAtStoryDate, compareStoryDates, formatStoryDate, hasStoryDate, isAfterStoryDate } from './lib/dates.js'
 import { isSupabaseConfigured, supabase } from './lib/supabase.js'
 
@@ -227,8 +227,11 @@ function Workspace({ session }) {
   const [storyLoading, setStoryLoading] = useState(true)
   const [dataLoading, setDataLoading] = useState(false)
   const [reloadKey, setReloadKey] = useState(0)
+  const loadedStoryIdRef = useRef(null)
+  const lastStorySyncAtRef = useRef(0)
   const [syncStatus, setSyncStatus] = useState('connecting')
   const [editor, setEditor] = useState(null)
+  const [updateAvailable, setUpdateAvailable] = useState(false)
   const [notice, setNotice] = useState(null)
   const [search, setSearch] = useState('')
   const [characterFilter, setCharacterFilter] = useState('all')
@@ -267,11 +270,14 @@ function Workspace({ session }) {
       setEvents([])
       setRelationships([])
       setEventCharacterLinks([])
+      setDataLoading(false)
+      loadedStoryIdRef.current = null
       return undefined
     }
     let active = true
     async function loadStoryData() {
-      setDataLoading(true)
+      if (loadedStoryIdRef.current !== selectedStoryId) setDataLoading(true)
+      lastStorySyncAtRef.current = Date.now()
       const [characterResult, eventResult, relationshipResult, linkResult] = await Promise.all([
         supabase.from('characters').select('*').eq('story_id', selectedStoryId).order('created_at', { ascending: true }),
         supabase.from('timeline_events').select('*').eq('story_id', selectedStoryId).order('order_index', { ascending: true }),
@@ -286,6 +292,8 @@ function Workspace({ session }) {
           setEvents(eventResult.data || [])
           setRelationships(relationshipResult.data || [])
           setEventCharacterLinks(linkResult.data || [])
+          loadedStoryIdRef.current = selectedStoryId
+          lastStorySyncAtRef.current = Date.now()
         }
         setDataLoading(false)
       }
@@ -300,31 +308,86 @@ function Workspace({ session }) {
   }, [selectedStoryId, reloadKey])
 
   useEffect(() => {
-    const refreshVisibleData = () => {
-      if (document.visibilityState === 'hidden') return
-      setReloadKey(value => value + 1)
-      refreshStories().catch(loadError => setNotice({ type: 'error', text: loadError.message || '同步故事列表失败。' }))
-    }
-    window.addEventListener('focus', refreshVisibleData)
-    document.addEventListener('visibilitychange', refreshVisibleData)
-    if (!selectedStoryId) {
-      setSyncStatus('connected')
-      return () => {
-        window.removeEventListener('focus', refreshVisibleData)
-        document.removeEventListener('visibilitychange', refreshVisibleData)
+    if (!import.meta.env.PROD) return undefined
+    let checking = false
+    let lastCheckAt = 0
+    async function checkForUpdate() {
+      const now = Date.now()
+      if (checking || document.visibilityState === 'hidden' || now - lastCheckAt < 5_000) return
+      checking = true
+      lastCheckAt = now
+      try {
+        const indexUrl = new URL(`${import.meta.env.BASE_URL}index.html`, window.location.origin)
+        indexUrl.searchParams.set('versionCheck', String(Date.now()))
+        const response = await fetch(indexUrl, { cache: 'no-store' })
+        if (!response.ok) return
+        const html = await response.text()
+        const latestAsset = new DOMParser().parseFromString(html, 'text/html').querySelector('script[type="module"][src]')?.getAttribute('src')
+        if (!latestAsset) return
+        const latestPath = new URL(latestAsset, response.url).pathname
+        const currentPath = new URL(import.meta.url).pathname
+        if (latestPath !== currentPath) {
+          if (editor) setUpdateAvailable(true)
+          else window.location.reload()
+        }
+      } catch {
+        // A failed version check should not interrupt the current editing session.
+      } finally {
+        checking = false
       }
     }
+    window.addEventListener('focus', checkForUpdate)
+    document.addEventListener('visibilitychange', checkForUpdate)
+    const interval = window.setInterval(checkForUpdate, 5 * 60 * 1000)
+    return () => {
+      window.removeEventListener('focus', checkForUpdate)
+      document.removeEventListener('visibilitychange', checkForUpdate)
+      window.clearInterval(interval)
+    }
+  }, [editor])
+
+  useEffect(() => {
+    if (updateAvailable && !editor) window.location.reload()
+  }, [updateAvailable, editor])
+
+  useEffect(() => {
+    if (!selectedStoryId) {
+      setSyncStatus('connected')
+      return undefined
+    }
+    let refreshTimer = null
+    let shouldRefreshStories = false
+    const scheduleRefresh = (includeStoryList = false) => {
+      shouldRefreshStories ||= includeStoryList
+      if (refreshTimer !== null) return
+      refreshTimer = window.setTimeout(() => {
+        refreshTimer = null
+        if (document.visibilityState === 'hidden') return
+        const refreshList = shouldRefreshStories
+        shouldRefreshStories = false
+        lastStorySyncAtRef.current = Date.now()
+        setReloadKey(value => value + 1)
+        if (refreshList) refreshStories().catch(loadError => setNotice({ type: 'error', text: loadError.message || '同步故事列表失败。' }))
+      }, 180)
+    }
+    const refreshOnReturn = () => {
+      if (document.visibilityState === 'hidden' || Date.now() - lastStorySyncAtRef.current < 60_000) return
+      scheduleRefresh(true)
+    }
+    window.addEventListener('focus', refreshOnReturn)
+    document.addEventListener('visibilitychange', refreshOnReturn)
     let channel = supabase.channel(`story-sync-${user.id}-${selectedStoryId}`)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'stories', filter: `user_id=eq.${user.id}` }, refreshVisibleData)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'stories', filter: `user_id=eq.${user.id}` }, () => scheduleRefresh(true))
     for (const table of ['characters', 'timeline_events', 'event_characters', 'relationships']) {
-      channel = channel.on('postgres_changes', { event: '*', schema: 'public', table, filter: `story_id=eq.${selectedStoryId}` }, refreshVisibleData)
+      channel = channel.on('postgres_changes', { event: '*', schema: 'public', table, filter: `story_id=eq.${selectedStoryId}` }, () => scheduleRefresh())
     }
     channel.subscribe(status => {
       setSyncStatus(status === 'SUBSCRIBED' ? 'connected' : status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' ? 'error' : 'connecting')
     })
     return () => {
-      window.removeEventListener('focus', refreshVisibleData)
-      document.removeEventListener('visibilitychange', refreshVisibleData)
+      window.removeEventListener('focus', refreshOnReturn)
+      document.removeEventListener('visibilitychange', refreshOnReturn)
+      if (refreshTimer !== null) window.clearTimeout(refreshTimer)
       supabase.removeChannel(channel)
     }
   }, [selectedStoryId, user.id, refreshStories])
