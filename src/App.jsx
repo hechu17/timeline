@@ -838,7 +838,7 @@ function EditorDialog({ kind, record, characters, events, calendarMode = 'gregor
   const [error, setError] = useState('')
   const [quickCharacter, setQuickCharacter] = useState({
     name: '', role: '', color: CHARACTER_COLORS[characters.length % CHARACTER_COLORS.length],
-    birth_date: '', death_date: '', birth_era_id: '', birth_year: '', birth_month: '', birth_day: '',
+    birth_date: null, death_date: null, birth_era_id: '', birth_year: '', birth_month: '', birth_day: '',
     death_era_id: '', death_year: '', death_month: '', death_day: '', description: '',
   })
   const availableCharacters = [...characters, ...inlineCharacters.filter(person => !characters.some(item => item.id === person.id))]
@@ -876,13 +876,18 @@ function EditorDialog({ kind, record, characters, events, calendarMode = 'gregor
     setQuickCharacterBusy(true)
     setError('')
     try {
-      const person = await onAddCharacter({ ...quickCharacter, name: quickCharacter.name.trim() })
+      const person = await onAddCharacter({
+        ...quickCharacter,
+        name: quickCharacter.name.trim(),
+        birth_date: quickCharacter.birth_date || null,
+        death_date: quickCharacter.death_date || null,
+      })
       if (!person?.id) throw new Error('人物没有成功保存，请重试。')
       setInlineCharacters(current => [...current, person])
       update('characterIds', [...new Set([...(form.characterIds || []), person.id])])
       setQuickCharacter({
         name: '', role: '', color: CHARACTER_COLORS[(characters.length + inlineCharacters.length + 1) % CHARACTER_COLORS.length],
-        birth_date: '', death_date: '', birth_era_id: '', birth_year: '', birth_month: '', birth_day: '',
+        birth_date: null, death_date: null, birth_era_id: '', birth_year: '', birth_month: '', birth_day: '',
         death_era_id: '', death_year: '', death_month: '', death_day: '', description: '',
       })
       setQuickAddOpen(false)
