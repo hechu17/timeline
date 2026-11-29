@@ -758,6 +758,10 @@ function TimelineView({ events, allEvents, characters, characterById, linksByEve
           <button className="add-event-row" onClick={() => onAdd(sortDirection)}><span>＋</span>把下一个时刻加入时间线</button>
         </div>
       )}
+      <div className="timeline-jump-controls" role="group" aria-label="页面快速跳转">
+        <button type="button" title="回到页面顶部" aria-label="回到页面顶部" onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}><strong>↑</strong><span>顶</span></button>
+        <button type="button" title="跳到页面底部" aria-label="跳到页面底部" onClick={() => window.scrollTo({ top: document.scrollingElement?.scrollHeight || document.documentElement.scrollHeight, behavior: 'smooth' })}><strong>↓</strong><span>底</span></button>
+      </div>
     </section>
   )
 }
