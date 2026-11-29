@@ -218,6 +218,7 @@ function AuthScreen() {
 function Workspace({ session }) {
   const user = session.user
   const [stories, setStories] = useState([])
+  const [trashedStories, setTrashedStories] = useState([])
   const [selectedStoryId, setSelectedStoryId] = useState(null)
   const [characters, setCharacters] = useState([])
   const [events, setEvents] = useState([])
@@ -239,8 +240,10 @@ function Workspace({ session }) {
   const refreshStories = useCallback(async () => {
     const { data, error } = await supabase.from('stories').select('*').order('created_at', { ascending: true })
     if (error) throw error
-    setStories(data || [])
-    setSelectedStoryId(current => current && data?.some(story => story.id === current) ? current : data?.[0]?.id || null)
+    const activeStories = (data || []).filter(story => !story.deleted_at)
+    setStories(activeStories)
+    setTrashedStories((data || []).filter(story => story.deleted_at))
+    setSelectedStoryId(current => current && activeStories.some(story => story.id === current) ? current : activeStories[0]?.id || null)
   }, [])
 
   useEffect(() => {
@@ -251,8 +254,10 @@ function Workspace({ session }) {
         const { data, error } = await supabase.from('stories').select('*').order('created_at', { ascending: true })
         if (error) throw error
         if (active) {
-          setStories(data || [])
-          setSelectedStoryId(current => current && data?.some(story => story.id === current) ? current : data?.[0]?.id || null)
+          const activeStories = (data || []).filter(story => !story.deleted_at)
+          setStories(activeStories)
+          setTrashedStories((data || []).filter(story => story.deleted_at))
+          setSelectedStoryId(current => current && activeStories.some(story => story.id === current) ? current : activeStories[0]?.id || null)
         }
       } catch (loadError) {
         if (active) setNotice({ type: 'error', text: loadError.message || '故事列表加载失败。' })
@@ -529,19 +534,48 @@ function Workspace({ session }) {
 
   async function deleteRecord(kind, record) {
     const labels = { story: '故事项目', character: '人物', event: '事件', relationship: '关系' }
-    if (!window.confirm(`确定删除${labels[kind]}“${record.title || record.name || `${characterById[record.source_character_id]?.name || '人物'}与${characterById[record.target_character_id]?.name || '人物'}`}”吗？`)) return
+    const recordName = record.title || record.name || `${characterById[record.source_character_id]?.name || '人物'}与${characterById[record.target_character_id]?.name || '人物'}`
+    const confirmation = kind === 'story'
+      ? `要将故事“${recordName}”移入回收站吗？其中的人物、事件和关系会保留，可在 30 天内恢复。`
+      : `确定删除${labels[kind]}“${recordName}”吗？`
+    if (!window.confirm(confirmation)) return
+    if (kind === 'story') {
+      const { data, error } = await supabase.from('stories').update({ deleted_at: new Date().toISOString() })
+        .eq('id', record.id).eq('updated_at', record.updated_at).is('deleted_at', null).select().maybeSingle()
+      if (error || !data) {
+        setNotice({ type: 'error', text: error?.message || '故事内容刚刚有更新，请刷新后再试。' })
+        return
+      }
+      try {
+        await refreshStories()
+        setNotice({ type: 'success', text: '故事已移入回收站，可在 30 天内恢复。' })
+      } catch (refreshError) {
+        setNotice({ type: 'error', text: refreshError.message || '故事已移入回收站，但列表刷新失败。' })
+      }
+      return
+    }
     const table = kind === 'story' ? 'stories' : kind === 'character' ? 'characters' : kind === 'event' ? 'timeline_events' : 'relationships'
     const { error } = await supabase.from(table).delete().eq('id', record.id)
     if (error) {
       setNotice({ type: 'error', text: error.message || '删除失败，请重试。' })
       return
     }
-    if (kind === 'story') {
+    setReloadKey(value => value + 1)
+    setNotice({ type: 'success', text: `${labels[kind]}已删除。` })
+  }
+
+  async function restoreStory(story) {
+    const { data, error } = await supabase.from('stories').update({ deleted_at: null })
+      .eq('id', story.id).eq('updated_at', story.updated_at).not('deleted_at', 'is', null).select().maybeSingle()
+    if (error || !data) {
+      setNotice({ type: 'error', text: error?.message || '故事状态刚刚有更新，请刷新后再试。' })
+      return
+    }
+    try {
       await refreshStories()
-      setNotice({ type: 'success', text: '故事项目已删除。' })
-    } else {
-      setReloadKey(value => value + 1)
-      setNotice({ type: 'success', text: `${labels[kind]}已删除。` })
+      setNotice({ type: 'success', text: `「${story.title}」已恢复到故事列表。` })
+    } catch (refreshError) {
+      setNotice({ type: 'error', text: refreshError.message || '故事已恢复，但列表刷新失败。' })
     }
   }
 
@@ -575,6 +609,7 @@ function Workspace({ session }) {
 
         <div className="side-section-label workspace-label">工作区</div>
         <nav className="primary-nav" aria-label="工作区导航">
+          <button className={tab === 'stories' ? 'active' : ''} onClick={() => setTab('stories')}><span className="nav-glyph">▤</span>故事管理<span className="nav-count">{stories.length}</span></button>
           <button className={tab === 'timeline' ? 'active' : ''} onClick={() => setTab('timeline')}><span className="nav-glyph">↗</span>时间线<span className="nav-count">{events.length}</span></button>
           <button className={tab === 'characters' ? 'active' : ''} onClick={() => setTab('characters')}><span className="nav-glyph">◉</span>人物<span className="nav-count">{characters.length}</span></button>
           <button className={tab === 'relationships' ? 'active' : ''} onClick={() => setTab('relationships')}><span className="nav-glyph">⌘</span>关系<span className="nav-count">{relationships.length}</span></button>
@@ -588,12 +623,12 @@ function Workspace({ session }) {
 
       <main className="main-panel">
         <header className="topbar">
-          <div className="breadcrumbs"><span>故事工作台</span><i>/</i><strong>{selectedStory?.title || '新建你的第一个故事'}</strong></div>
+          <div className="breadcrumbs"><span>故事工作台</span><i>/</i><strong>{tab === 'stories' ? '故事管理' : selectedStory?.title || '新建你的第一个故事'}</strong></div>
           <div className="topbar-right"><span className="cloud-label"><span className={syncStatus === 'error' ? 'sync-error' : ''} /> {syncStatus === 'connected' ? '云端已连接' : syncStatus === 'error' ? '连接中断' : '正在同步'}</span><span className="topbar-date">创作空间</span></div>
         </header>
         {notice && !selectedStory && <div className={`notice ${notice.type} outside-notice`} role="status"><span>{notice.type === 'error' ? '!' : '✓'}</span>{notice.text}<button aria-label="关闭提示" onClick={() => setNotice(null)}>×</button></div>}
 
-        {!selectedStory && !storyLoading ? (
+        {!selectedStory && !storyLoading && tab !== 'stories' ? (
           <section className="welcome-empty">
             <div className="empty-orbit"><span>叙</span><i /><b /></div>
             <p className="eyebrow">从一个故事开始</p>
@@ -605,29 +640,30 @@ function Workspace({ session }) {
           <div className="content-wrap">
             <section className="page-heading">
               <div>
-                <p className="eyebrow">{tab === 'timeline' ? 'CHRONOLOGY · 故事进程' : tab === 'characters' ? 'CAST · 人物档案' : 'CONNECTIONS · 人物网络'}</p>
-                <h1>{tab === 'timeline' ? '时间线' : tab === 'characters' ? '人物' : '关系图谱'}</h1>
-                <p className="heading-description">{tab === 'timeline' ? '把每个重要时刻放回正确的位置。' : tab === 'characters' ? '整理人物信息，随时核对他们的年龄与经历。' : '记录人物之间的关系，以及它们如何变化。'}</p>
+                <p className="eyebrow">{tab === 'stories' ? 'STORY ARCHIVE · 创作项目' : tab === 'timeline' ? 'CHRONOLOGY · 故事进程' : tab === 'characters' ? 'CAST · 人物档案' : 'CONNECTIONS · 人物网络'}</p>
+                <h1>{tab === 'stories' ? '故事管理' : tab === 'timeline' ? '时间线' : tab === 'characters' ? '人物' : '关系图谱'}</h1>
+                <p className="heading-description">{tab === 'stories' ? '查看、切换和整理你的故事项目。' : tab === 'timeline' ? '把每个重要时刻放回正确的位置。' : tab === 'characters' ? '整理人物信息，随时核对他们的年龄与经历。' : '记录人物之间的关系，以及它们如何变化。'}</p>
               </div>
               <div className="heading-actions">
                 {tab === 'timeline' && <button className="button button-secondary" onClick={() => beginCreate('character')}>＋ 添加人物</button>}
-                <button className="button button-primary" onClick={() => beginCreate(tab === 'timeline' ? 'event' : tab === 'characters' || characters.length < 2 ? 'character' : 'relationship')}>
-                  ＋ {tab === 'timeline' ? '添加事件' : tab === 'characters' || characters.length < 2 ? '添加人物' : '添加关系'}
+                <button className="button button-primary" onClick={() => tab === 'stories' ? beginCreate('story') : beginCreate(tab === 'timeline' ? 'event' : tab === 'characters' || characters.length < 2 ? 'character' : 'relationship')}>
+                  ＋ {tab === 'stories' ? '新建故事' : tab === 'timeline' ? '添加事件' : tab === 'characters' || characters.length < 2 ? '添加人物' : '添加关系'}
                 </button>
-                <button className="icon-button story-more" title="编辑故事信息" onClick={() => beginEdit('story', selectedStory)}>•••</button>
+                {tab !== 'stories' && selectedStory && <button className="icon-button story-more" title="编辑故事信息" onClick={() => beginEdit('story', selectedStory)}>•••</button>}
               </div>
             </section>
 
-            <section className="summary-strip" aria-label="故事概览">
+            {selectedStory && tab !== 'stories' && <section className="summary-strip" aria-label="故事概览">
               <div><span>人物</span><strong>{characters.length.toString().padStart(2, '0')}</strong></div>
               <div><span>时间线事件</span><strong>{events.length.toString().padStart(2, '0')}</strong></div>
               <div><span>人物关系</span><strong>{relationships.length.toString().padStart(2, '0')}</strong></div>
               <div className="summary-note"><span className="summary-mark">✳</span><span>{selectedStory?.summary || '故事的细节，正从这里长出来。'}</span></div>
-            </section>
+            </section>}
 
             {notice && <div className={`notice ${notice.type}`} role="status"><span>{notice.type === 'error' ? '!' : '✓'}</span>{notice.text}<button aria-label="关闭提示" onClick={() => setNotice(null)}>×</button></div>}
-            {dataLoading || storyLoading ? <div className="loading-line"><span className="spinner" />正在整理故事资料…</div> : (
+            {storyLoading || (tab !== 'stories' && dataLoading) ? <div className="loading-line"><span className="spinner" />正在整理故事资料…</div> : (
               <>
+                {tab === 'stories' && <StoriesView stories={stories} trashedStories={trashedStories} selectedStoryId={selectedStoryId} onOpen={story => { setSelectedStoryId(story.id); setTab('timeline') }} onEdit={story => beginEdit('story', story)} onDelete={story => deleteRecord('story', story)} onRestore={restoreStory} onAdd={() => beginCreate('story')} />}
                 {tab === 'timeline' && <TimelineView events={visibleEvents} allEvents={events} characters={characters} characterById={characterById} linksByEvent={linksByEvent} search={search} setSearch={setSearch} characterFilter={characterFilter} setCharacterFilter={setCharacterFilter} calendarMode={calendarMode} eras={customEras} onEdit={(record, options) => beginEdit('event', record, options)} onDelete={record => deleteRecord('event', record)} onAdd={addEventAtEnd} onInsert={preset => beginCreate('event', preset)} />}
                 {tab === 'characters' && <CharactersView characters={characters} events={events} linksByEvent={linksByEvent} calendarMode={calendarMode} eras={customEras} onEdit={record => beginEdit('character', record)} onDelete={record => deleteRecord('character', record)} onAdd={() => beginCreate('character')} />}
                 {tab === 'relationships' && <RelationshipsView relationships={relationships} characterById={characterById} characters={characters} onEdit={record => beginEdit('relationship', record)} onDelete={record => deleteRecord('relationship', record)} onAdd={() => beginCreate('relationship')} onAddCharacter={() => beginCreate('character')} />}
@@ -766,6 +802,54 @@ function TimelineView({ events, allEvents, characters, characterById, linksByEve
   )
 }
 
+function StoriesView({ stories, trashedStories, selectedStoryId, onOpen, onEdit, onDelete, onRestore, onAdd }) {
+  const [view, setView] = useState('active')
+  const visibleStories = view === 'active' ? stories : trashedStories
+  return (
+    <>
+      <div className="story-view-toolbar">
+        <div className="story-view-toggle" role="tablist" aria-label="故事列表类型">
+          <button type="button" role="tab" aria-selected={view === 'active'} className={view === 'active' ? 'active' : ''} onClick={() => setView('active')}>我的故事 <span>{stories.length}</span></button>
+          <button type="button" role="tab" aria-selected={view === 'trash'} className={view === 'trash' ? 'active' : ''} onClick={() => setView('trash')}>回收站 <span>{trashedStories.length}</span></button>
+        </div>
+        <p>{view === 'active' ? '删除的故事会在回收站保留 30 天。' : '故事满 30 天后会自动永久删除，恢复后会回到故事列表。'}</p>
+      </div>
+      {visibleStories.length ? (
+        <section className="story-grid" aria-label={view === 'active' ? '故事项目列表' : '回收站故事列表'}>
+          {visibleStories.map((story, index) => {
+            const isSelected = view === 'active' && story.id === selectedStoryId
+            const createdDate = story.created_at ? new Date(story.created_at).toLocaleDateString('zh-CN', { year: 'numeric', month: 'short', day: 'numeric' }) : '—'
+            if (view === 'trash') {
+              const deletedAt = story.deleted_at ? new Date(story.deleted_at) : null
+              const expiresAt = deletedAt ? new Date(deletedAt.getTime() + 30 * 24 * 60 * 60 * 1000) : null
+              const daysRemaining = expiresAt ? Math.max(0, Math.ceil((expiresAt.getTime() - Date.now()) / (24 * 60 * 60 * 1000))) : 30
+              return (
+                <article className="story-card trashed-story-card" key={story.id}>
+                  <div className="story-card-head"><span className="story-card-index">{String(index + 1).padStart(2, '0')}</span><span className="story-card-status">回收站</span></div>
+                  <h2>{story.title}</h2>
+                  <p className="story-card-summary">{story.summary || '没有故事简介。'}</p>
+                  <div className="story-card-meta"><span>删除于<strong>{deletedAt ? deletedAt.toLocaleDateString('zh-CN', { year: 'numeric', month: 'short', day: 'numeric' }) : '—'}</strong></span><span>自动清理<strong>{expiresAt ? expiresAt.toLocaleDateString('zh-CN', { year: 'numeric', month: 'short', day: 'numeric' }) : '30 天后'}</strong></span></div>
+                  <div className="trash-card-actions"><span>{daysRemaining ? `剩余 ${daysRemaining} 天` : '即将永久删除'}</span><button className="button button-secondary" onClick={() => onRestore(story)}>恢复故事</button></div>
+                </article>
+              )
+            }
+            return (
+              <article className={`story-card ${isSelected ? 'selected' : ''}`} key={story.id}>
+                <div className="story-card-head"><span className="story-card-index">{String(index + 1).padStart(2, '0')}</span><span className={`story-card-status ${isSelected ? 'current' : ''}`}>{isSelected ? '当前故事' : '故事项目'}</span><div className="record-actions"><button onClick={() => onEdit(story)}>编辑</button><button className="danger-text" onClick={() => onDelete(story)}>移入回收站</button></div></div>
+                <h2>{story.title}</h2>
+                <p className="story-card-summary">{story.summary || '还没有故事简介。添加一句概述，帮助自己快速回到故事的核心。'}</p>
+                <div className="story-card-meta"><span>时间体系<strong>{story.calendar_mode === 'custom' ? '自定义纪年' : '现实公历'}</strong></span><span>创建时间<strong>{createdDate}</strong></span></div>
+                <button className="story-card-open" onClick={() => onOpen(story)}>{isSelected ? '继续创作' : '打开故事'}<span>→</span></button>
+              </article>
+            )
+          })}
+          {view === 'active' && <button className="story-new-card" onClick={onAdd}><span>＋</span><strong>新建故事</strong><small>开启一个新的创作项目</small></button>}
+        </section>
+      ) : <EmptyState title={view === 'active' ? '还没有故事项目' : '回收站是空的'} copy={view === 'active' ? '创建一个故事，再逐步整理人物、事件和关系。' : '移入回收站的故事会在这里保留 30 天。'} action={view === 'active' ? '新建故事' : undefined} onAction={view === 'active' ? onAdd : undefined} />}
+    </>
+  )
+}
+
 function CharactersView({ characters, events, linksByEvent, calendarMode = 'gregorian', eras = [], onEdit, onDelete, onAdd }) {
   if (!characters.length) return <EmptyState title="还没有人物档案" copy="先添加主角，再慢慢补上生日、经历和故事中的位置。" action="添加第一个人物" onAction={onAdd} />
   return (
@@ -885,7 +969,7 @@ function RelationshipNetwork({ characters, relationships, centerCharacterId, onS
 }
 
 function EmptyState({ title, copy, action, onAction }) {
-  return <div className="empty-state"><span className="empty-state-orbit">✳</span><p className="eyebrow">留白也是开始</p><h2>{title}</h2><p>{copy}</p><button className="button button-secondary" onClick={onAction}>＋　{action}</button></div>
+  return <div className="empty-state"><span className="empty-state-orbit">✳</span><p className="eyebrow">留白也是开始</p><h2>{title}</h2><p>{copy}</p>{action && <button className="button button-secondary" onClick={onAction}>＋　{action}</button>}</div>
 }
 
 function EditorDialog({ kind, record, characters, events, calendarMode = 'gregorian', eras = DEFAULT_CUSTOM_ERAS, openQuickAdd = false, onChangeCalendarMode, onAddCharacter, onClose, onSave }) {
